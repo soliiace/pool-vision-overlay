@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -40,6 +41,7 @@ class CaptureService : Service() {
         super.onCreate()
         isRunning = true
         startForegroundNotification()
+        broadcastStatus(true)
 
         val thread = HandlerThread("PoolCaptureWorker").apply { start() }
         workerThread = thread
@@ -163,12 +165,7 @@ class CaptureService : Service() {
                 val scaleY = metrics.heightPixels.toFloat() / h.toFloat()
                 val scaledScene = TableDetector.SceneState(
                     tableRect = scene.tableRect?.let {
-                        android.graphics.RectF(
-                            it.left * scaleX,
-                            it.top * scaleY,
-                            it.right * scaleX,
-                            it.bottom * scaleY
-                        )
+                        RectF(it.left * scaleX, it.top * scaleY, it.right * scaleX, it.bottom * scaleY)
                     },
                     cueBall = scene.cueBall?.let {
                         TableDetector.Ball(
@@ -213,8 +210,16 @@ class CaptureService : Service() {
         }
     }
 
+    private fun broadcastStatus(running: Boolean) {
+        sendBroadcast(Intent(ACTION_STATUS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_RUNNING, running)
+        })
+    }
+
     override fun onDestroy() {
         isRunning = false
+        broadcastStatus(false)
         try {
             virtualDisplay?.release()
         } catch (_: Exception) {
@@ -258,6 +263,8 @@ class CaptureService : Service() {
     companion object {
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val ACTION_STATUS = "com.poolvision.overlay.ACTION_STATUS"
+        const val EXTRA_RUNNING = "extra_running"
 
         @Volatile
         var isRunning: Boolean = false
