@@ -1,260 +1,322 @@
 package com.poolvision.overlay
 
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.RectF
-import kotlin.math.*
-
-data class BallDetection(
-    val x: Float,
-    val y: Float,
-    val radius: Float,
-    val isCue: Boolean,
-    val confidence: Float
-)
-
-data class DetectionResult(
-    val tableBounds: RectF?,
-    val cueBall: BallDetection?,
-    val targetBall: BallDetection?,
-    val allBalls: List<BallDetection>
-)
+import java.util.ArrayDeque
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 object TableDetector {
-    private var prevCueX = -1f
-    private var prevCueY = -1f
-    private var prevTargetX = -1f
-    private var prevTargetY = -1f
-    private var smoothTable: RectF? = null
+
+    data class Ball(
+        val x: Float,
+        val y: Float,
+        val radius: Float,
+        val isWhiteCue: Boolean,
+        val brightness: Float
+    )
+
+    data class SceneState(
+        val tableRect: RectF? = null,
+        val cueBall: Ball? = null,
+        val balls: List<Ball> = emptyList()
+    )
+
+    private var cachedTable: RectF? = null
+    private var frameCounter = 0
 
     fun resetTracking() {
-        prevCueX = -1f
-        prevCueY = -1f
-        prevTargetX = -1f
-        prevTargetY = -1f
-        smoothTable = null
+        cachedTable = null
+        frameCounter = 0
     }
 
-    fun detect(bitmap: Bitmap): DetectionResult {
-        val scale = 4
-        val w = bitmap.width / scale
-        val h = bitmap.height / scale
-        if (w < 60 || h < 60) {
-            return DetectionResult(null, null, null, emptyList())
-        }
+    fun analyze(bitmap: Bitmap): SceneState {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 100 || h < 100) return SceneState()
 
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        // Wait: getPixels with stride=w on full bitmap wouldn't downsample, so sample properly:
-        for (y in 0 until h) {
-            val sy = y * scale
-            val rowOffset = y * w
-            for (x in 0 until w) {
-                pixels[rowOffset + x] = bitmap.getPixel(x * scale, sy)
-            }
-        }
+        frameCounter++
+        val table = if (cachedTable == null || frameCounter % 15 == 0) {
+            findTableBounds(bitmap).also { if (it != null) cachedTable = it }
+        } else {
+            cachedTable
+        } ?: return SceneState()
 
-        // 1. Histogram-based green felt bounding box (ignores stray green UI icons)
-        val colGreen = IntArray(w)
-        val rowGreen = IntArray(h)
-        var totalGreen = 0
+        val balls = findBalls(bitmap, table)
+        val cueBall = balls
+            .filter { it.isWhiteCue }
+            .maxByOrNull { it.brightness }
 
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val c = pixels[y * w + x]
-                if (isFeltColor(Color.red(c), Color.green(c), Color.blue(c))) {
-                    colGreen[x]++
-                    rowGreen[y]++
-                    totalGreen++
+        return SceneState(
+            tableRect = table,
+            cueBall = cueBall,
+            balls = balls
+        )
+    }
+
+    private fun findTableBounds(bitmap: Bitmap): RectF? {
+        val w = bitmap.width
+        val h = bitmap.height
+        val step = 4
+
+        val cols = w / step
+        val rows = h / step
+        if (cols <= 4 || rows <= 4) return null
+
+        val colFeltCount = IntArray(cols)
+        val rowFeltCount = IntArray(rows)
+
+        for (ry in 0 until rows) {
+            val y = ry * step
+            for (cx in 0 until cols) {
+                val x = cx * step
+                val p = bitmap.getPixel(x, y)
+                if (isFeltColor(p)) {
+                    colFeltCount[cx]++
+                    rowFeltCount[ry]++
                 }
             }
         }
 
-        if (totalGreen < (w * h) / 25) {
-            return DetectionResult(smoothTable, null, null, emptyList())
+        val minColHits = (rows * 0.22f).toInt().coerceAtLeast(6)
+        val minRowHits = (cols * 0.22f).toInt().coerceAtLeast(6)
+
+        var leftCol = -1
+        var rightCol = -1
+        for (c in 0 until cols) {
+            if (colFeltCount[c] >= minColHits) {
+                if (leftCol == -1) leftCol = c
+                rightCol = c
+            }
         }
 
-        val minColHits = (h * 0.14f).toInt().coerceAtLeast(6)
-        val minRowHits = (w * 0.14f).toInt().coerceAtLeast(6)
-
-        var left = 0
-        while (left < w - 1 && colGreen[left] < minColHits) left++
-        var right = w - 1
-        while (right > left && colGreen[right] < minColHits) right--
-
-        var top = 0
-        while (top < h - 1 && rowGreen[top] < minRowHits) top++
-        var bottom = h - 1
-        while (bottom > top && rowGreen[bottom] < minRowHits) bottom--
-
-        if (right - left < w / 4 || bottom - top < h / 4) {
-            return DetectionResult(smoothTable, null, null, emptyList())
+        var topRow = -1
+        var bottomRow = -1
+        for (r in 0 until rows) {
+            if (rowFeltCount[r] >= minRowHits) {
+                if (topRow == -1) topRow = r
+                bottomRow = r
+            }
         }
 
-        val rawRect = RectF(
-            (left * scale).toFloat() / bitmap.width,
-            (top * scale).toFloat() / bitmap.height,
-            (right * scale).toFloat() / bitmap.width,
-            (bottom * scale).toFloat() / bitmap.height
+        if (leftCol == -1 || rightCol - leftCol < cols * 0.35f) return null
+        if (topRow == -1 || bottomRow - topRow < rows * 0.25f) return null
+
+        return RectF(
+            (leftCol * step).toFloat(),
+            (topRow * step).toFloat(),
+            (rightCol * step).toFloat(),
+            (bottomRow * step).toFloat()
         )
+    }
 
-        val tableRect = smoothTable?.let { prev ->
-            RectF(
-                lerp(prev.left, rawRect.left, 0.25f),
-                lerp(prev.top, rawRect.top, 0.25f),
-                lerp(prev.right, rawRect.right, 0.25f),
-                lerp(prev.bottom, rawRect.bottom, 0.25f)
-            )
-        } ?: rawRect
-        smoothTable = tableRect
+    private fun findBalls(bitmap: Bitmap, table: RectF): List<Ball> {
+        val step = 3
+        val insetX = table.width() * 0.035f
+        val insetY = table.height() * 0.045f
 
-        // 2. Scan inside table bounds for white cue ball & colored object balls
-        val padX = ((right - left) * 0.03f).toInt().coerceAtLeast(2)
-        val padY = ((bottom - top) * 0.03f).toInt().coerceAtLeast(2)
-        val scanL = (left + padX).coerceIn(2, w - 3)
-        val scanR = (right - padX).coerceIn(scanL + 1, w - 2)
-        val scanT = (top + padY).coerceIn(2, h - 3)
-        val scanB = (bottom - padY).coerceIn(scanT + 1, h - 2)
+        val startX = (table.left + insetX).toInt().coerceAtLeast(0)
+        val endX = (table.right - insetX).toInt().coerceAtMost(bitmap.width - 1)
+        val startY = (table.top + insetY).toInt().coerceAtLeast(0)
+        val endY = (table.bottom - insetY).toInt().coerceAtMost(bitmap.height - 1)
 
-        val visited = BooleanArray(w * h)
-        val detectedBalls = mutableListOf<BallDetection>()
+        val gridW = ((endX - startX) / step).coerceAtLeast(1)
+        val gridH = ((endY - startY) / step).coerceAtLeast(1)
+        if (gridW <= 4 || gridH <= 4) return emptyList()
 
-        for (y in scanT until scanB) {
-            for (x in scanL until scanR) {
-                val idx = y * w + x
-                if (visited[idx]) continue
-                val c = pixels[idx]
-                val r = Color.red(c)
-                val g = Color.green(c)
-                val b = Color.blue(c)
-                val cls = classifyPixel(r, g, b)
-                if (cls == 0) continue
+        // Собираем пиксели стола в один массив для быстрого чтения и морфологической очистки
+        val pixels = IntArray(gridW * gridH)
+        val rawMask = BooleanArray(gridW * gridH)
 
-                // Flood-fill connected non-felt blob to compute accurate centroid & size
+        for (gy in 0 until gridH) {
+            val py = startY + gy * step
+            val rowOffset = gy * gridW
+            for (gx in 0 until gridW) {
+                val px = startX + gx * step
+                val p = bitmap.getPixel(px, py)
+                pixels[rowOffset + gx] = p
+                rawMask[rowOffset + gx] = !isFeltColor(p) && !isPocketHole(p)
+            }
+        }
+
+        // Лёгкая медианная фильтрация 3x3: убирает одиночные блики, искры кия и мелкий шум интерфейса
+        val cleanMask = BooleanArray(gridW * gridH)
+        for (gy in 1 until gridH - 1) {
+            for (gx in 1 until gridW - 1) {
+                var neighbors = 0
+                for (dy in -1..1) {
+                    val rOff = (gy + dy) * gridW
+                    for (dx in -1..1) {
+                        if (rawMask[rOff + gx + dx]) neighbors++
+                    }
+                }
+                cleanMask[gy * gridW + gx] = neighbors >= 4
+            }
+        }
+
+        val visited = BooleanArray(gridW * gridH)
+        val balls = mutableListOf<Ball>()
+        val queue = ArrayDeque<Int>()
+
+        val minR = (min(table.width(), table.height()) * 0.014f).coerceAtLeast(6f)
+        val maxR = (min(table.width(), table.height()) * 0.048f).coerceAtLeast(24f)
+
+        for (gy in 1 until gridH - 1) {
+            for (gx in 1 until gridW - 1) {
+                val idx = gy * gridW + gx
+                if (visited[idx] || !cleanMask[idx]) continue
+
+                visited[idx] = true
+                queue.add(idx)
+
+                var count = 0
                 var sumX = 0f
                 var sumY = 0f
-                var count = 0
-                var whitePixels = 0
-                var minBx = x; var maxBx = x
-                var minBy = y; var maxBy = y
+                var minGx = gx
+                var maxGx = gx
+                var minGy = gy
+                var maxGy = gy
+                var whiteLikePixels = 0
+                var totalV = 0f
 
-                val queue = IntArray(140)
-                var head = 0
-                var tail = 0
-                queue[tail++] = idx
-                visited[idx] = true
+                while (queue.isNotEmpty()) {
+                    val cur = queue.removeFirst()
+                    val cx = cur % gridW
+                    val cy = cur / gridW
 
-                while (head < tail && count < 120) {
-                    val cur = queue[head++]
-                    val cx = cur % w
-                    val cy = cur / w
+                    val p = pixels[cur]
+                    val (sat, valB) = getSatAndVal(p)
+
+                    count++
                     sumX += cx
                     sumY += cy
-                    count++
-                    if (cx < minBx) minBx = cx
-                    if (cx > maxBx) maxBx = cx
-                    if (cy < minBy) minBy = cy
-                    if (cy > maxBy) maxBy = cy
+                    totalV += valB
 
-                    val cc = pixels[cur]
-                    if (classifyPixel(Color.red(cc), Color.green(cc), Color.blue(cc)) == 1) {
-                        whitePixels++
+                    // Белый биток имеет высокую яркость V и низкую насыщенность S (с учётом лёгкой тени на краях шара)
+                    if (valB > 0.78f && sat < 0.24f) {
+                        whiteLikePixels++
                     }
 
-                    for (ny in (cy - 1)..(cy + 1)) {
-                        if (ny < scanT || ny >= scanB) continue
-                        for (nx in (cx - 1)..(cx + 1)) {
-                            if (nx < scanL || nx >= scanR) continue
-                            val nIdx = ny * w + nx
-                            if (!visited[nIdx]) {
-                                val nc = pixels[nIdx]
-                                if (classifyPixel(Color.red(nc), Color.green(nc), Color.blue(nc)) != 0) {
-                                    visited[nIdx] = true
-                                    if (tail < queue.size) queue[tail++] = nIdx
-                                }
+                    if (cx < minGx) minGx = cx
+                    if (cx > maxGx) maxGx = cx
+                    if (cy < minGy) minGy = cy
+                    if (cy > maxGy) maxGy = cy
+
+                    for (dy in -1..1) {
+                        val ny = cy + dy
+                        if (ny < 0 || ny >= gridH) continue
+                        val rowOff = ny * gridW
+                        for (dx in -1..1) {
+                            val nx = cx + dx
+                            if (nx < 0 || nx >= gridW) continue
+                            val nIdx = rowOff + nx
+                            if (!visited[nIdx] && cleanMask[nIdx]) {
+                                visited[nIdx] = true
+                                queue.add(nIdx)
                             }
                         }
                     }
                 }
 
-                val bw = (maxBx - minBx + 1).toFloat()
-                val bh = (maxBy - minBy + 1).toFloat()
-                val aspect = if (bh > 0f) bw / bh else 0f
+                val blobW = (maxGx - minGx + 1) * step.toFloat()
+                val blobH = (maxGy - minGy + 1) * step.toFloat()
+                val radius = (blobW + blobH) * 0.25f
+                val aspect = if (blobH > 0f) blobW / blobH else 0f
+                val area = count * step * step.toFloat()
+                val boxArea = (blobW * blobH).coerceAtLeast(1f)
+                val fillRatio = area / boxArea
 
-                // Filter out UI bars, cues, or tiny noise
-                if (count in 4..85 && aspect in 0.55f..1.8f) {
-                    val normX = ((sumX / count) + 0.5f) * scale / bitmap.width
-                    val normY = ((sumY / count) + 0.5f) * scale / bitmap.height
-                    val normR = (max(bw, bh) * 0.5f * scale) / min(bitmap.width, bitmap.height)
-                    val isCue = whitePixels.toFloat() / count > 0.55f
-                    val conf = (count / 25f).coerceIn(0.3f, 1.0f)
-                    detectedBalls.add(BallDetection(normX, normY, normR, isCue, conf))
+                if (radius in minR..maxR && aspect in 0.65f..1.45f && fillRatio in 0.45f..0.95f && count >= 5) {
+                    val centerX = startX + (sumX / count) * step
+                    val centerY = startY + (sumY / count) * step
+                    val whiteRatio = whiteLikePixels.toFloat() / count
+                    val avgVal = totalV / count
+                    balls.add(
+                        Ball(
+                            x = centerX,
+                            y = centerY,
+                            radius = radius,
+                            isWhiteCue = whiteRatio > 0.38f,
+                            brightness = avgVal * 255f
+                        )
+                    )
                 }
             }
         }
 
-        // Select best cue ball (with temporal stability)
-        val cueCandidates = detectedBalls.filter { it.isCue }
-        val bestCue = if (cueCandidates.isNotEmpty()) {
-            if (prevCueX >= 0f) {
-                cueCandidates.minByOrNull {
-                    hypot(it.x - prevCueX, it.y - prevCueY) - it.confidence * 0.03f
+        return mergeCloseBlobs(balls)
+    }
+
+    private fun mergeCloseBlobs(balls: List<Ball>): List<Ball> {
+        if (balls.size <= 1) return balls
+        val merged = mutableListOf<Ball>()
+        val used = BooleanArray(balls.size)
+
+        for (i in balls.indices) {
+            if (used[i]) continue
+            var cur = balls[i]
+            used[i] = true
+            for (j in i + 1 until balls.size) {
+                if (used[j]) continue
+                val other = balls[j]
+                val dist = hypot(cur.x - other.x, cur.y - other.y)
+                if (dist < (cur.radius + other.radius) * 0.72f) {
+                    used[j] = true
+                    cur = Ball(
+                        x = (cur.x + other.x) * 0.5f,
+                        y = (cur.y + other.y) * 0.5f,
+                        radius = max(cur.radius, other.radius),
+                        isWhiteCue = cur.isWhiteCue || other.isWhiteCue,
+                        brightness = max(cur.brightness, other.brightness)
+                    )
                 }
-            } else {
-                cueCandidates.maxByOrNull { it.confidence }
             }
-        } else null
-
-        if (bestCue != null) {
-            prevCueX = if (prevCueX < 0f) bestCue.x else lerp(prevCueX, bestCue.x, 0.55f)
-            prevCueY = if (prevCueY < 0f) bestCue.y else lerp(prevCueY, bestCue.y, 0.55f)
+            merged.add(cur)
         }
-
-        val smoothedCue = bestCue?.copy(x = prevCueX, y = prevCueY)
-
-        // Select best target ball (distinct from cue ball)
-        val objCandidates = detectedBalls.filter {
-            !it.isCue && (smoothedCue == null || hypot(it.x - smoothedCue.x, it.y - smoothedCue.y) > 0.025f)
-        }
-        val bestTarget = if (objCandidates.isNotEmpty()) {
-            if (prevTargetX >= 0f) {
-                objCandidates.minByOrNull {
-                    hypot(it.x - prevTargetX, it.y - prevTargetY) - it.confidence * 0.02f
-                }
-            } else if (smoothedCue != null) {
-                objCandidates.minByOrNull { hypot(it.x - smoothedCue.x, it.y - smoothedCue.y) }
-            } else {
-                objCandidates.maxByOrNull { it.confidence }
-            }
-        } else null
-
-        if (bestTarget != null) {
-            prevTargetX = if (prevTargetX < 0f) bestTarget.x else lerp(prevTargetX, bestTarget.x, 0.55f)
-            prevTargetY = if (prevTargetY < 0f) bestTarget.y else lerp(prevTargetY, bestTarget.y, 0.55f)
-        }
-
-        val smoothedTarget = bestTarget?.copy(x = prevTargetX, y = prevTargetY)
-
-        return DetectionResult(tableRect, smoothedCue, smoothedTarget, detectedBalls)
+        return merged
     }
 
-    private fun isFeltColor(r: Int, g: Int, b: Int): Boolean {
-        // Supports classic green, tournament blue-cyan, and red/burgundy felts
-        val isGreenFelt = g > r * 1.15f && g > b * 1.05f && g in 45..225
-        val isBlueFelt = b > r * 1.25f && g > r * 1.05f && b in 60..230
-        return isGreenFelt || isBlueFelt
+    private fun isFeltColor(color: Int): Boolean {
+        val r = ((color shr 16) and 0xFF) / 255f
+        val g = ((color shr 8) and 0xFF) / 255f
+        val b = (color and 0xFF) / 255f
+
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val delta = maxC - minC
+
+        // Сукно не должно быть слишком тёмным (луза/тень) или выбеленным бликом
+        if (maxC < 0.16f || maxC > 0.90f) return false
+        val sat = if (maxC > 0f) delta / maxC else 0f
+        if (sat < 0.25f) return false
+
+        // Вычисляем Hue в градусах [0..360)
+        val hue = when {
+            delta < 0.0001f -> 0f
+            maxC == g -> 60f * (((b - r) / delta) + 2f)
+            maxC == b -> 60f * (((r - g) / delta) + 4f)
+            else -> 60f * (((g - b) / delta) % 6f)
+        }.let { if (it < 0f) it + 360f else it }
+
+        // Классические столы 8 Ball Pool: изумрудно-зелёные (85°..165°) и сине-голубые (175°..235°)
+        return hue in 85f..235f
     }
 
-    // 0 = felt/background, 1 = white cue ball, 2 = colored object ball
-    private fun classifyPixel(r: Int, g: Int, b: Int): Int {
-        if (isFeltColor(r, g, b)) return 0
-        val hi = max(r, max(g, b))
-        val lo = min(r, min(g, b))
-        val sat = if (hi == 0) 0f else (hi - lo).toFloat() / hi
-        if (hi > 195 && sat < 0.22f) return 1
-        if (hi > 95 && sat > 0.36f) return 2
-        return 0
+    private fun isPocketHole(color: Int): Boolean {
+        val r = (color shr 16) and 0xFF
+        val g = (color shr 8) and 0xFF
+        val b = color and 0xFF
+        return r < 42 && g < 42 && b < 42
     }
 
-    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+    private fun getSatAndVal(color: Int): Pair<Float, Float> {
+        val r = ((color shr 16) and 0xFF) / 255f
+        val g = ((color shr 8) and 0xFF) / 255f
+        val b = (color and 0xFF) / 255f
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val sat = if (maxC > 0f) (maxC - minC) / maxC else 0f
+        return sat to maxC
+    }
 }
