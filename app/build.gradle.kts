@@ -5,14 +5,24 @@ plugins {
 
 android {
     namespace = "com.poolvision.overlay"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.poolvision.overlay"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        targetSdk = 34
+        versionCode = 4
+        versionName = "0.4"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
     }
 
     compileOptions {
@@ -23,11 +33,9 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
 
-    buildTypes {
-        release {
-            isMinifyEnabled = false
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-        }
-    }
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
 }
