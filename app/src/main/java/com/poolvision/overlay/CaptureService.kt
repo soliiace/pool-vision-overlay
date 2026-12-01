@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
@@ -36,6 +37,16 @@ class CaptureService : Service() {
     private var currentHeight = 0
     private var currentDensity = 0
     private var lastProcessTime = 0L
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            super.onStop()
+            handler?.post {
+                releaseCaptureResources()
+            }
+            stopSelf()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -60,7 +71,11 @@ class CaptureService : Service() {
         if (code == Activity.RESULT_OK && data != null) {
             if (projection == null) {
                 val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                projection = mgr.getMediaProjection(code, data)
+                val proj = mgr.getMediaProjection(code, data)
+                if (proj != null) {
+                    proj.registerCallback(projectionCallback, handler ?: Handler(Looper.getMainLooper()))
+                    projection = proj
+                }
             }
             handler?.post {
                 setupVirtualDisplay()
@@ -93,6 +108,8 @@ class CaptureService : Service() {
                     virtualDisplay?.resize(w, h, d)
                 } catch (_: SecurityException) {
                     stopSelf()
+                } catch (_: IllegalStateException) {
+                    stopSelf()
                 }
             } else {
                 setupVirtualDisplay()
@@ -119,16 +136,7 @@ class CaptureService : Service() {
         currentHeight = h
         currentDensity = density
 
-        try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {
-        }
-        virtualDisplay = null
-
-        try {
-            imageReader?.close()
-        } catch (_: Exception) {
-        }
+        releaseCaptureResources()
 
         val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         imageReader = reader
@@ -207,7 +215,23 @@ class CaptureService : Service() {
             )
         } catch (_: SecurityException) {
             stopSelf()
+        } catch (_: IllegalStateException) {
+            stopSelf()
         }
+    }
+
+    private fun releaseCaptureResources() {
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
+        virtualDisplay = null
+
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        imageReader = null
     }
 
     private fun broadcastStatus(running: Boolean) {
@@ -220,18 +244,16 @@ class CaptureService : Service() {
     override fun onDestroy() {
         isRunning = false
         broadcastStatus(false)
+        releaseCaptureResources()
         try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {
-        }
-        try {
-            imageReader?.close()
+            projection?.unregisterCallback(projectionCallback)
         } catch (_: Exception) {
         }
         try {
             projection?.stop()
         } catch (_: Exception) {
         }
+        projection = null
         workerThread?.quitSafely()
         workerThread = null
         handler = null
