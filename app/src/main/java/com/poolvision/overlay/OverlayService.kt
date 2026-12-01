@@ -1,48 +1,34 @@
 package com.poolvision.overlay
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Service
-import android.content.*
+import android.content.Intent
 import android.graphics.PixelFormat
-import android.graphics.RectF
 import android.os.Build
 import android.os.IBinder
-import android.view.Gravity
 import android.view.WindowManager
+import androidx.core.app.NotificationCompat
 
 class OverlayService : Service() {
-    private lateinit var wm: WindowManager
-    private var view: PoolOverlayView? = null
 
-    private val receiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == CaptureService.ACTION_DETECTIONS) {
-                val tblArr = intent.getFloatArrayExtra(CaptureService.EXTRA_TABLE)
-                val tableRect = if (tblArr != null && tblArr.size == 4) {
-                    RectF(tblArr[0], tblArr[1], tblArr[2], tblArr[3])
-                } else null
-
-                val cue = intent.getFloatArrayExtra(CaptureService.EXTRA_CUE)
-                val obj = intent.getFloatArrayExtra(CaptureService.EXTRA_OBJECT)
-                val flatOthers = intent.getFloatArrayExtra(CaptureService.EXTRA_OTHERS)
-                val fps = intent.getIntExtra(CaptureService.EXTRA_FPS, 0)
-
-                val othersList = mutableListOf<FloatArray>()
-                if (flatOthers != null) {
-                    var i = 0
-                    while (i + 1 < flatOthers.size) {
-                        othersList.add(floatArrayOf(flatOthers[i], flatOthers[i + 1]))
-                        i += 2
-                    }
-                }
-                view?.updateOverlay(tableRect, cue, obj, othersList, fps)
-            }
-        }
-    }
+    private var windowManager: WindowManager? = null
+    private var overlayView: PoolOverlayView? = null
 
     override fun onCreate() {
         super.onCreate()
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        val type = if (Build.VERSION.SDK_INT >= 26) {
+        isRunning = true
+        instance = this
+        startForegroundNotification()
+
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = wm
+
+        val view = PoolOverlayView(this)
+        overlayView = view
+
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
@@ -58,35 +44,75 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= 28) {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-        }
+        )
 
-        view = PoolOverlayView(this)
-        wm.addView(view, params)
-
-        val filter = IntentFilter(CaptureService.ACTION_DETECTIONS)
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(receiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(receiver, filter)
+        try {
+            wm.addView(view, params)
+        } catch (_: Exception) {
+            stopSelf()
         }
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
+
+    fun pushScene(newScene: TableDetector.SceneState) {
+        overlayView?.updateScene(newScene)
+    }
+
+    fun updateOverlay(newScene: TableDetector.SceneState) {
+        overlayView?.updateScene(newScene)
+    }
+
     override fun onDestroy() {
-        try {
-            unregisterReceiver(receiver)
-        } catch (_: Exception) {
+        isRunning = false
+        if (instance === this) instance = null
+        overlayView?.let { v ->
+            try {
+                windowManager?.removeView(v)
+            } catch (_: Exception) {
+            }
         }
-        view?.let { wm.removeView(it) }
-        view = null
+        overlayView = null
+        windowManager = null
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun startForegroundNotification() {
+        val channelId = "pool_overlay_channel"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val chan = NotificationChannel(
+                channelId,
+                "Pool Overlay Service",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(chan)
+        }
+        val notif: Notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("Pool Vision Overlay")
+            .setContentText("Оверлей траекторий активен")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setOngoing(true)
+            .build()
+        startForeground(101, notif)
+    }
+
+    companion object {
+        const val ACTION_DETECTIONS = "com.poolvision.overlay.ACTION_DETECTIONS"
+        const val EXTRA_TABLE = "extra_table"
+        const val EXTRA_CUE = "extra_cue"
+        const val EXTRA_OBJECT = "extra_object"
+        const val EXTRA_OTHERS = "extra_others"
+        const val EXTRA_FPS = "extra_fps"
+
+        @Volatile
+        var isRunning: Boolean = false
+
+        @Volatile
+        var instance: OverlayService? = null
+    }
 }
