@@ -2,12 +2,15 @@
 package com.poolvision.overlay
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.RectF
-import java.util.ArrayDeque
+import android.util.Log
 import kotlin.math.abs
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 object TableDetector {
 
@@ -25,279 +28,457 @@ object TableDetector {
         val balls: List<Ball> = emptyList()
     )
 
+    private data class EdgeLine(
+        val position: Int,
+        val support: Int,
+        val strength: Long
+    )
+
     private var cachedTable: RectF? = null
     private var frameCounter = 0
+
+    private var lastVerticalLines: List<EdgeLine> = emptyList()
+    private var lastHorizontalLines: List<EdgeLine> = emptyList()
+    private var lastDetectedRect: RectF? = null
+
+    private const val TAG = "TableDetector"
+
+    private const val DETECTION_INTERVAL = 1
+
+    // Минимальная протяжённость линии относительно стороны изображения.
+    private const val MIN_LINE_SUPPORT = 0.50f
+
+    // Минимальный порог градиента Собеля.
+    private const val MIN_GRADIENT = 45
+
+    // Адаптивный порог относительно максимального градиента.
+    private const val GRADIENT_FACTOR = 0.20f
+
+    // Минимальное расстояние между найденными линиями.
+    private const val MIN_LINE_DISTANCE = 0.012f
+
+    private const val OLD_WEIGHT = 0.72f
 
     fun resetTracking() {
         cachedTable = null
         frameCounter = 0
+
+        lastVerticalLines = emptyList()
+        lastHorizontalLines = emptyList()
+        lastDetectedRect = null
+
+        Log.d(TAG, "Tracking reset")
     }
 
+    /**
+     * Основной метод анализа кадра.
+     */
     fun analyze(bitmap: Bitmap): SceneState {
-        val w = bitmap.width
-        val h = bitmap.height
-
-        if (w < 100 || h < 100) return SceneState()
+        if (bitmap.width < 100 || bitmap.height < 100) {
+            Log.w(TAG, "Frame too small: ${bitmap.width}x${bitmap.height}")
+            return SceneState()
+        }
 
         frameCounter++
 
-        val table = if (cachedTable == null || frameCounter % 12 == 0) {
-            val detected = findTableBounds(bitmap)
+        lastVerticalLines = emptyList()
+        lastHorizontalLines = emptyList()
+        lastDetectedRect = null
 
-            if (detected != null) {
-                smoothTableBounds(cachedTable, detected).also {
-                    cachedTable = it
-                }
-            } else {
-                cachedTable
-            }
+        val detected = if (
+            cachedTable == null ||
+            frameCounter % DETECTION_INTERVAL == 0
+        ) {
+            findTableBounds(bitmap)
         } else {
-            cachedTable
-        } ?: return SceneState()
+            null
+        }
+
+        if (detected != null) {
+            cachedTable = smoothTableBounds(cachedTable, detected)
+        }
+
+        val table = cachedTable ?: run {
+            Log.w(TAG, "Table not detected")
+            drawDetectedLines(bitmap)
+            return SceneState()
+        }
 
         val balls = findBalls(bitmap, table)
 
+        // Отрисовываем линии после поиска шаров,
+        // чтобы диагностические линии не влияли на их обнаружение.
+        drawDetectedLines(bitmap)
+
         val cueBall = balls
             .filter { it.isWhiteCue }
-            .maxByOrNull { it.radius * 2f + it.brightness * 0.05f }
+            .maxByOrNull {
+                it.radius * 2f + it.brightness * 0.05f
+            }
             ?: balls.maxByOrNull { it.brightness }
 
         return SceneState(
-            tableRect = table,
+            tableRect = RectF(table),
             cueBall = cueBall,
             balls = balls
         )
     }
 
-/**
- * Определяет внутреннюю область игрового поля.
- *
- * Сначала выделяет сукно по HSV, затем уточняет границы
- * по нескольким горизонтальным и вертикальным сечениям.
- *
- * В отличие от обычного boundingRect, границы не определяются
- * по крайним пикселям всей связной цветовой области.
- */
-private fun findTableBounds(bitmap: Bitmap): RectF? {
-    val w = bitmap.width
-    val h = bitmap.height
+    /**
+     * Ищет границы игрового поля по вертикальным
+     * и горизонтальным линиям Собеля.
+     *
+     * Выбираются две наиболее протяжённые линии
+     * каждого направления.
+     */
+    private fun findTableBounds(bitmap: Bitmap): RectF? {
+        val width = bitmap.width
+        val height = bitmap.height
 
-    if (w < 100 || h < 100) return null
+        Log.d(TAG, "========== TABLE EDGE DETECTION ==========")
+        Log.d(TAG, "Frame #$frameCounter, image: ${width}x${height}")
 
-    val hsv = FloatArray(3)
+        val gray = toGrayscale(bitmap)
+        val blurred = boxBlur(gray, width, height)
 
-    // Образцы берём из центральной области.
-    val hues = mutableListOf<Float>()
-    val saturations = mutableListOf<Float>()
-    val values = mutableListOf<Float>()
+        val gxValues = IntArray(width * height)
+        val gyValues = IntArray(width * height)
 
-    for (sy in 0..6) {
-        for (sx in 0..6) {
-            val x = (w * (0.36f + sx * 0.046f))
-                .toInt().coerceIn(0, w - 1)
+        var maxGx = 0
+        var maxGy = 0
 
-            val y = (h * (0.34f + sy * 0.053f))
-                .toInt().coerceIn(0, h - 1)
+        // 1. Вычисляем градиенты Собеля.
+        for (y in 1 until height - 1) {
+            for (x in 1 until width - 1) {
+                val i = y * width + x
 
-            android.graphics.Color.colorToHSV(
-                bitmap.getPixel(x, y), hsv
-            )
+                val gx =
+                    -blurred[i - width - 1] +
+                            blurred[i - width + 1] -
+                            2 * blurred[i - 1] +
+                            2 * blurred[i + 1] -
+                            blurred[i + width - 1] +
+                            blurred[i + width + 1]
 
-            hues.add(hsv[0])
-            saturations.add(hsv[1])
-            values.add(hsv[2])
+                val gy =
+                    -blurred[i - width - 1] -
+                            2 * blurred[i - width] -
+                            blurred[i - width + 1] +
+                            blurred[i + width - 1] +
+                            2 * blurred[i + width] +
+                            blurred[i + width + 1]
+
+                val absGx = abs(gx)
+                val absGy = abs(gy)
+
+                gxValues[i] = absGx
+                gyValues[i] = absGy
+
+                maxGx = max(maxGx, absGx)
+                maxGy = max(maxGy, absGy)
+            }
         }
-    }
 
-    val feltHue = median(hues)
-    val feltSat = median(saturations)
-    val feltValue = median(values)
+        Log.d(TAG, "Max Sobel X: $maxGx")
+        Log.d(TAG, "Max Sobel Y: $maxGy")
 
-    if (feltSat < 0.12f || feltValue < 0.08f) return null
+        if (maxGx == 0 || maxGy == 0) {
+            Log.w(TAG, "No gradients detected")
+            return null
+        }
 
-    fun matchesFelt(x: Int, y: Int): Boolean {
-        if (x !in 0 until w || y !in 0 until h) return false
-
-        android.graphics.Color.colorToHSV(
-            bitmap.getPixel(x, y), hsv
+        val thresholdX = max(
+            MIN_GRADIENT,
+            (maxGx * GRADIENT_FACTOR).toInt()
         )
 
-        val hueDiff = abs(hsv[0] - feltHue)
-        val hueDistance = min(hueDiff, 360f - hueDiff)
+        val thresholdY = max(
+            MIN_GRADIENT,
+            (maxGy * GRADIENT_FACTOR).toInt()
+        )
 
-        val saturationDiff = abs(hsv[1] - feltSat)
+        Log.d(TAG, "Threshold X: $thresholdX")
+        Log.d(TAG, "Threshold Y: $thresholdY")
 
-        val valueMatches =
-            hsv[2] >= max(0.06f, feltValue * 0.30f) &&
-            hsv[2] <= min(1f, feltValue * 1.65f + 0.08f)
+        // 2. Суммируем градиенты по столбцам и строкам.
+        val verticalSupport = IntArray(width)
+        val horizontalSupport = IntArray(height)
 
-        return hueDistance <= 13f &&
-            saturationDiff <= 0.30f &&
-            valueMatches
-    }
+        val verticalStrength = LongArray(width)
+        val horizontalStrength = LongArray(height)
 
-    /*
-     * Ищем границу не по одному пикселю, а по устойчивому
-     * переходу цвета: три последовательных несовпадения.
-     */
-    fun scanHorizontal(y: Int, direction: Int): Int? {
-        val center = w / 2
-        var misses = 0
+        for (y in 1 until height - 1) {
+            for (x in 1 until width - 1) {
+                val i = y * width + x
 
-        for (distance in 0 until w / 2) {
-            val x = center + distance * direction
+                val gx = gxValues[i]
+                val gy = gyValues[i]
 
-            if (matchesFelt(x, y)) {
-                misses = 0
-            } else {
-                misses++
+                if (gx >= thresholdX) {
+                    verticalSupport[x]++
+                    verticalStrength[x] += gx.toLong()
+                }
 
-                if (misses >= 3) {
-                    return x - (misses - 1) * direction
+                if (gy >= thresholdY) {
+                    horizontalSupport[y]++
+                    horizontalStrength[y] += gy.toLong()
                 }
             }
         }
 
-        return null
-    }
+        // 3. Ищем длинные вертикальные и горизонтальные линии.
+        val verticalLines = findLines(
+            support = verticalSupport,
+            strength = verticalStrength,
+            minSupport = (height * MIN_LINE_SUPPORT).toInt()
+        )
 
-    fun scanVertical(x: Int, direction: Int): Int? {
-        val center = h / 2
-        var misses = 0
+        val horizontalLines = findLines(
+            support = horizontalSupport,
+            strength = horizontalStrength,
+            minSupport = (width * MIN_LINE_SUPPORT).toInt()
+        )
 
-        for (distance in 0 until h / 2) {
-            val y = center + distance * direction
+        lastVerticalLines = verticalLines
+        lastHorizontalLines = horizontalLines
 
-            if (matchesFelt(x, y)) {
-                misses = 0
-            } else {
-                misses++
+        // 4. Выводим все найденные линии в Logcat.
+        Log.d(TAG, "---------- VERTICAL LINES ----------")
+        Log.d(TAG, "Found: ${verticalLines.size}")
 
-                if (misses >= 3) {
-                    return y - (misses - 1) * direction
-                }
-            }
+        verticalLines.forEachIndexed { index, line ->
+            Log.d(
+                TAG,
+                "VERTICAL #$index: " +
+                        "x=${line.position}, " +
+                        "support=${line.support}/$height, " +
+                        "strength=${line.strength}"
+            )
         }
 
-        return null
+        Log.d(TAG, "---------- HORIZONTAL LINES ----------")
+        Log.d(TAG, "Found: ${horizontalLines.size}")
+
+        horizontalLines.forEachIndexed { index, line ->
+            Log.d(
+                TAG,
+                "HORIZONTAL #$index: " +
+                        "y=${line.position}, " +
+                        "support=${line.support}/$width, " +
+                        "strength=${line.strength}"
+            )
+        }
+
+        /*
+         * Требуются как минимум две линии каждого направления.
+         * Берём две самые протяжённые линии.
+         */
+        if (verticalLines.size < 2 || horizontalLines.size < 2) {
+            Log.w(
+                TAG,
+                "Not enough lines: " +
+                        "vertical=${verticalLines.size}, " +
+                        "horizontal=${horizontalLines.size}"
+            )
+            return null
+        }
+
+        val left = verticalLines[1].position
+        val right = verticalLines[0].position
+
+        val top = horizontalLines[1].position
+        val bottom = horizontalLines[0].position
+
+        // 5. Формируем прямоугольник.
+        val rect = RectF(
+            min(left, right).toFloat(),
+            min(top, bottom).toFloat(),
+            max(left, right).toFloat(),
+            max(top, bottom).toFloat()
+        )
+
+        Log.d(
+            TAG,
+            "Candidate rectangle: " +
+                    "left=${rect.left}, " +
+                    "top=${rect.top}, " +
+                    "right=${rect.right}, " +
+                    "bottom=${rect.bottom}"
+        )
+
+        // Проверяем корректность геометрии.
+        if (rect.width() < width * 0.35f) {
+            Log.w(TAG, "Rejected: rectangle width too small")
+            return null
+        }
+
+        if (rect.height() < height * 0.25f) {
+            Log.w(TAG, "Rejected: rectangle height too small")
+            return null
+        }
+
+        val ratio = rect.width() / rect.height()
+
+        if (ratio !in 1.25f..3.0f) {
+            Log.w(TAG, "Rejected: invalid aspect ratio $ratio")
+            return null
+        }
+
+        if (rect.width() < width * 0.40f) {
+            Log.w(TAG, "Rejected: rectangle width below final threshold")
+            return null
+        }
+
+        if (rect.height() < height * 0.30f) {
+            Log.w(TAG, "Rejected: rectangle height below final threshold")
+            return null
+        }
+
+        lastDetectedRect = RectF(rect)
+
+        Log.d(
+            TAG,
+            "ACCEPTED RECTANGLE: " +
+                    "left=${rect.left}, " +
+                    "top=${rect.top}, " +
+                    "right=${rect.right}, " +
+                    "bottom=${rect.bottom}, " +
+                    "width=${rect.width()}, " +
+                    "height=${rect.height()}, " +
+                    "ratio=$ratio"
+        )
+
+        return rect
     }
-
-    fun medianInt(items: List<Int>): Int? {
-        if (items.isEmpty()) return null
-        val sorted = items.sorted()
-        return sorted[sorted.size / 2]
-    }
-
-    // Несколько сечений уменьшают влияние шаров и разметки.
-    val horizontalY = listOf(
-        0.28f, 0.36f, 0.44f, 0.56f, 0.64f, 0.72f
-    ).map { (h * it).toInt() }
-
-    val verticalX = listOf(
-        0.25f, 0.35f, 0.42f, 0.58f, 0.65f, 0.75f
-    ).map { (w * it).toInt() }
-
-    val leftCandidates = horizontalY.mapNotNull {
-        scanHorizontal(it, -1)
-    }
-
-    val rightCandidates = horizontalY.mapNotNull {
-        scanHorizontal(it, 1)
-    }
-
-    val topCandidates = verticalX.mapNotNull {
-        scanVertical(it, -1)
-    }
-
-    val bottomCandidates = verticalX.mapNotNull {
-        scanVertical(it, 1)
-    }
-
-    val left = medianInt(leftCandidates) ?: return null
-    val right = medianInt(rightCandidates) ?: return null
-    val top = medianInt(topCandidates) ?: return null
-    val bottom = medianInt(bottomCandidates) ?: return null
-
-    val rect = RectF(
-        left.toFloat(),
-        top.toFloat(),
-        right.toFloat(),
-        bottom.toFloat()
-    )
-
-    if (rect.width() <= 0f || rect.height() <= 0f) return null
-
-    val ratio = rect.width() / rect.height()
-
-    if (ratio !in 1.25f..3.0f) return null
-    if (rect.width() < w * 0.35f) return null
-    if (rect.height() < h * 0.25f) return null
-
-    return rect
-}
-
 
     /**
-     * Морфологическое замыкание:
-     * сначала расширение маски, затем сужение.
+     * Из профиля градиентов извлекает отдельные линии.
      *
-     * Убирает небольшие отверстия и разрывы в области сукна.
+     * Каждая линия характеризуется:
+     * position — координата;
+     * support — количество пикселей с сильным градиентом;
+     * strength — суммарная сила градиента.
      */
-    private fun closeMask(
-        source: BooleanArray,
-        width: Int,
-        height: Int
-    ): BooleanArray {
+    private fun findLines(
+        support: IntArray,
+        strength: LongArray,
+        minSupport: Int
+    ): List<EdgeLine> {
 
-        val dilated = BooleanArray(source.size)
-        val result = BooleanArray(source.size)
+        if (support.size < 3) return emptyList()
 
-        // Dilate.
-        for (y in 1 until height - 1) {
-            for (x in 1 until width - 1) {
-                var found = false
+        val minDistance = max(
+            5,
+            (support.size * MIN_LINE_DISTANCE).toInt()
+        )
 
-                for (dy in -1..1) {
-                    for (dx in -1..1) {
-                        if (source[(y + dy) * width + x + dx]) {
-                            found = true
-                        }
-                    }
-                }
+        val candidates = mutableListOf<EdgeLine>()
 
-                dilated[y * width + x] = found
+        for (i in 1 until support.size - 1) {
+            val current = support[i]
+
+            if (current < minSupport) continue
+
+            if (
+                current >= support[i - 1] &&
+                current >= support[i + 1]
+            ) {
+                candidates.add(
+                    EdgeLine(
+                        position = i,
+                        support = current,
+                        strength = strength[i]
+                    )
+                )
             }
         }
 
-        // Erode.
+        // Сначала самые протяжённые линии.
+        candidates.sortWith(
+            compareByDescending<EdgeLine> { it.support }
+                .thenByDescending { it.strength }
+        )
+
+        val selected = mutableListOf<EdgeLine>()
+
+        for (candidate in candidates) {
+            val tooClose = selected.any {
+                abs(it.position - candidate.position) < minDistance
+            }
+
+            if (!tooClose) {
+                selected.add(candidate)
+            }
+        }
+
+        return selected.sortedWith(
+            compareByDescending<EdgeLine> { it.support }
+                .thenByDescending { it.strength }
+        )
+    }
+
+    /**
+     * Перевод изображения в оттенки серого.
+     */
+    private fun toGrayscale(bitmap: Bitmap): IntArray {
+        val width = bitmap.width
+        val height = bitmap.height
+
+        val pixels = IntArray(width * height)
+
+        bitmap.getPixels(
+            pixels,
+            0,
+            width,
+            0,
+            0,
+            width,
+            height
+        )
+
+        return IntArray(pixels.size) { i ->
+            val color = pixels[i]
+
+            val r = Color.red(color)
+            val g = Color.green(color)
+            val b = Color.blue(color)
+
+            (r * 299 + g * 587 + b * 114) / 1000
+        }
+    }
+
+    /**
+     * Простое размытие 3x3 перед применением Собеля.
+     */
+    private fun boxBlur(
+        source: IntArray,
+        width: Int,
+        height: Int
+    ): IntArray {
+
+        val result = source.copyOf()
+
         for (y in 1 until height - 1) {
             for (x in 1 until width - 1) {
-                var filled = true
+                var sum = 0
 
                 for (dy in -1..1) {
                     for (dx in -1..1) {
-                        if (!dilated[(y + dy) * width + x + dx]) {
-                            filled = false
-                        }
+                        sum += source[
+                            (y + dy) * width + x + dx
+                        ]
                     }
                 }
 
-                result[y * width + x] = filled
+                result[y * width + x] = sum / 9
             }
         }
 
         return result
     }
 
-    private fun median(values: List<Float>): Float {
-        if (values.isEmpty()) return 0f
-
-        val sorted = values.sorted()
-        return sorted[sorted.size / 2]
-    }
-
     /**
-     * Сглаживает небольшие скачки границ между контрольными кадрами.
+     * Сглаживание положения стола между кадрами.
      */
     private fun smoothTableBounds(
         previous: RectF?,
@@ -308,19 +489,125 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
             return RectF(detected)
         }
 
-        val oldWeight = 0.72f
-        val newWeight = 1f - oldWeight
+        val newWeight = 1f - OLD_WEIGHT
 
         return RectF(
-            previous.left * oldWeight + detected.left * newWeight,
-            previous.top * oldWeight + detected.top * newWeight,
-            previous.right * oldWeight + detected.right * newWeight,
-            previous.bottom * oldWeight + detected.bottom * newWeight
+            previous.left * OLD_WEIGHT + detected.left * newWeight,
+            previous.top * OLD_WEIGHT + detected.top * newWeight,
+            previous.right * OLD_WEIGHT + detected.right * newWeight,
+            previous.bottom * OLD_WEIGHT + detected.bottom * newWeight
         )
     }
 
     /**
-     * Ищет шары внутри игровой области по контрасту относительно сукна.
+     * Отрисовка всех найденных линий непосредственно на Bitmap.
+     *
+     * Вертикальные:
+     *   зелёный — остальные;
+     *   красный — две выбранные.
+     *
+     * Горизонтальные:
+     *   голубой — остальные;
+     *   жёлтый — две выбранные.
+     *
+     * Итоговый прямоугольник:
+     *   фиолетовый.
+     */
+    private fun drawDetectedLines(bitmap: Bitmap) {
+        if (!bitmap.isMutable) {
+            Log.w(TAG, "Bitmap is immutable: cannot draw diagnostic lines")
+            return
+        }
+
+        val canvas = Canvas(bitmap)
+
+        val normalStroke = max(2f, bitmap.width * 0.0025f)
+        val selectedStroke = normalStroke * 2f
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+
+        // Вертикальные линии.
+        lastVerticalLines.forEachIndexed { index, line ->
+            val selected = index < 2
+
+            paint.color = if (selected) {
+                Color.RED
+            } else {
+                Color.GREEN
+            }
+
+            paint.strokeWidth = if (selected) {
+                selectedStroke
+            } else {
+                normalStroke
+            }
+
+            canvas.drawLine(
+                line.position.toFloat(),
+                0f,
+                line.position.toFloat(),
+                bitmap.height.toFloat(),
+                paint
+            )
+
+            Log.d(
+                TAG,
+                "DRAW VERTICAL #$index at x=${line.position}, " +
+                        "selected=$selected"
+            )
+        }
+
+        // Горизонтальные линии.
+        lastHorizontalLines.forEachIndexed { index, line ->
+            val selected = index < 2
+
+            paint.color = if (selected) {
+                Color.YELLOW
+            } else {
+                Color.CYAN
+            }
+
+            paint.strokeWidth = if (selected) {
+                selectedStroke
+            } else {
+                normalStroke
+            }
+
+            canvas.drawLine(
+                0f,
+                line.position.toFloat(),
+                bitmap.width.toFloat(),
+                line.position.toFloat(),
+                paint
+            )
+
+            Log.d(
+                TAG,
+                "DRAW HORIZONTAL #$index at y=${line.position}, " +
+                        "selected=$selected"
+            )
+        }
+
+        // Итоговая рамка, если геометрия прошла проверки.
+        lastDetectedRect?.let { rect ->
+            paint.color = Color.MAGENTA
+            paint.strokeWidth = selectedStroke * 1.5f
+
+            canvas.drawRect(rect, paint)
+        }
+
+        Log.d(
+            TAG,
+            "Diagnostic drawing completed: " +
+                    "${lastVerticalLines.size} vertical, " +
+                    "${lastHorizontalLines.size} horizontal"
+        )
+    }
+
+    /**
+     * Поиск шаров внутри найденной области стола.
      */
     private fun findBalls(
         bitmap: Bitmap,
@@ -329,27 +616,20 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
 
         val step = 2
 
-        // tableRect теперь соответствует области сукна.
-        // Не используем прежний большой отступ, чтобы не терять шары
-        // рядом с бортами.
         val insetX = max(2f, table.width() * 0.008f)
         val insetY = max(2f, table.height() * 0.008f)
 
         val startX = (table.left + insetX)
-            .toInt()
-            .coerceAtLeast(0)
+            .toInt().coerceAtLeast(0)
 
         val endX = (table.right - insetX)
-            .toInt()
-            .coerceAtMost(bitmap.width - 1)
+            .toInt().coerceAtMost(bitmap.width - 1)
 
         val startY = (table.top + insetY)
-            .toInt()
-            .coerceAtLeast(0)
+            .toInt().coerceAtLeast(0)
 
         val endY = (table.bottom - insetY)
-            .toInt()
-            .coerceAtMost(bitmap.height - 1)
+            .toInt().coerceAtMost(bitmap.height - 1)
 
         val gridW = ((endX - startX) / step).coerceAtLeast(1)
         val gridH = ((endY - startY) / step).coerceAtLeast(1)
@@ -358,60 +638,56 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
             return emptyList()
         }
 
-        // Цвет сукна берём из центра игровой области.
         val centerSample = bitmap.getPixel(
             ((startX + endX) / 2).coerceIn(0, bitmap.width - 1),
             ((startY + endY) / 2).coerceIn(0, bitmap.height - 1)
         )
 
-        val feltR = (centerSample shr 16) and 0xFF
-        val feltG = (centerSample shr 8) and 0xFF
-        val feltB = centerSample and 0xFF
+        val feltR = Color.red(centerSample)
+        val feltG = Color.green(centerSample)
+        val feltB = Color.blue(centerSample)
 
-        fun isDifferentFromFelt(p: Int): Boolean {
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
+        fun isDifferentFromFelt(pixel: Int): Boolean {
+            val r = Color.red(pixel)
+            val g = Color.green(pixel)
+            val b = Color.blue(pixel)
 
             val diff =
                 abs(r - feltR) +
-                abs(g - feltG) +
-                abs(b - feltB)
+                        abs(g - feltG) +
+                        abs(b - feltB)
 
-            val isBlackHole =
-                r < 32 && g < 32 && b < 32
+            val isBlackHole = r < 32 && g < 32 && b < 32
 
             return diff > 68 && !isBlackHole
         }
 
         val pixels = IntArray(gridW * gridH)
-        val rawMask = BooleanArray(gridW * gridH)
+        val mask = BooleanArray(gridW * gridH)
 
         for (gy in 0 until gridH) {
-            val py = startY + gy * step
-            val rowOffset = gy * gridW
-
             for (gx in 0 until gridW) {
                 val px = startX + gx * step
-                val p = bitmap.getPixel(px, py)
+                val py = startY + gy * step
 
-                pixels[rowOffset + gx] = p
-                rawMask[rowOffset + gx] = isDifferentFromFelt(p)
+                val index = gy * gridW + gx
+                val pixel = bitmap.getPixel(px, py)
+
+                pixels[index] = pixel
+                mask[index] = isDifferentFromFelt(pixel)
             }
         }
 
         // Удаляем мелкий шум.
-        val cleanMask = BooleanArray(gridW * gridH)
+        val cleanMask = BooleanArray(mask.size)
 
         for (gy in 1 until gridH - 1) {
             for (gx in 1 until gridW - 1) {
                 var neighbors = 0
 
                 for (dy in -1..1) {
-                    val rowOffset = (gy + dy) * gridW
-
                     for (dx in -1..1) {
-                        if (rawMask[rowOffset + gx + dx]) {
+                        if (mask[(gy + dy) * gridW + gx + dx]) {
                             neighbors++
                         }
                     }
@@ -421,24 +697,31 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
             }
         }
 
-        val visited = BooleanArray(gridW * gridH)
+        val visited = BooleanArray(cleanMask.size)
         val balls = mutableListOf<Ball>()
-        val queue = ArrayDeque<Int>()
 
-        val minR = (min(table.width(), table.height()) * 0.015f)
+        val minRadius = (min(table.width(), table.height()) * 0.015f)
             .coerceAtLeast(5f)
 
-        val maxR = (min(table.width(), table.height()) * 0.055f)
+        val maxRadius = (min(table.width(), table.height()) * 0.055f)
             .coerceAtLeast(26f)
+
+        val queue = IntArray(cleanMask.size)
 
         for (gy in 1 until gridH - 1) {
             for (gx in 1 until gridW - 1) {
-                val idx = gy * gridW + gx
 
-                if (visited[idx] || !cleanMask[idx]) continue
+                val startIndex = gy * gridW + gx
 
-                visited[idx] = true
-                queue.add(idx)
+                if (visited[startIndex] || !cleanMask[startIndex]) {
+                    continue
+                }
+
+                var head = 0
+                var tail = 0
+
+                queue[tail++] = startIndex
+                visited[startIndex] = true
 
                 var count = 0
                 var sumX = 0f
@@ -449,61 +732,66 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
                 var minGy = gy
                 var maxGy = gy
 
-                var whiteLikePixels = 0
-                var totalLum = 0f
+                var whitePixels = 0
+                var totalBrightness = 0f
 
-                while (queue.isNotEmpty()) {
-                    val cur = queue.removeFirst()
+                while (head < tail) {
+                    val current = queue[head++]
 
-                    val cx = cur % gridW
-                    val cy = cur / gridW
+                    val cx = current % gridW
+                    val cy = current / gridW
 
-                    val p = pixels[cur]
+                    val pixel = pixels[current]
 
-                    val r = ((p shr 16) and 0xFF) / 255f
-                    val g = ((p shr 8) and 0xFF) / 255f
-                    val b = (p and 0xFF) / 255f
+                    val r = Color.red(pixel) / 255f
+                    val g = Color.green(pixel) / 255f
+                    val b = Color.blue(pixel) / 255f
 
                     val maxC = max(r, max(g, b))
                     val minC = min(r, min(g, b))
 
-                    val sat = if (maxC > 0f) {
+                    val saturation = if (maxC > 0f) {
                         (maxC - minC) / maxC
                     } else {
                         0f
                     }
 
-                    val lum = (r + g + b) / 3f
+                    val luminance = (r + g + b) / 3f
 
                     count++
                     sumX += cx
                     sumY += cy
-                    totalLum += lum
+                    totalBrightness += luminance
 
-                    if (lum > 0.72f && sat < 0.30f) {
-                        whiteLikePixels++
+                    if (luminance > 0.72f && saturation < 0.30f) {
+                        whitePixels++
                     }
 
-                    if (cx < minGx) minGx = cx
-                    if (cx > maxGx) maxGx = cx
-                    if (cy < minGy) minGy = cy
-                    if (cy > maxGy) maxGy = cy
+                    minGx = min(minGx, cx)
+                    maxGx = max(maxGx, cx)
+                    minGy = min(minGy, cy)
+                    maxGy = max(maxGy, cy)
 
                     for (dy in -1..1) {
-                        val ny = cy + dy
-                        if (ny < 0 || ny >= gridH) continue
-
-                        val rowOffset = ny * gridW
-
                         for (dx in -1..1) {
                             val nx = cx + dx
-                            if (nx < 0 || nx >= gridW) continue
+                            val ny = cy + dy
 
-                            val nIdx = rowOffset + nx
+                            if (
+                                nx !in 0 until gridW ||
+                                ny !in 0 until gridH
+                            ) {
+                                continue
+                            }
 
-                            if (!visited[nIdx] && cleanMask[nIdx]) {
-                                visited[nIdx] = true
-                                queue.add(nIdx)
+                            val neighborIndex = ny * gridW + nx
+
+                            if (
+                                !visited[neighborIndex] &&
+                                cleanMask[neighborIndex]
+                            ) {
+                                visited[neighborIndex] = true
+                                queue[tail++] = neighborIndex
                             }
                         }
                     }
@@ -513,14 +801,19 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
                 val blobH = (maxGy - minGy + 1) * step.toFloat()
 
                 val radius = (blobW + blobH) * 0.25f
-                val aspect = if (blobH > 0f) blobW / blobH else 0f
+
+                val aspect = if (blobH > 0f) {
+                    blobW / blobH
+                } else {
+                    0f
+                }
 
                 val area = count * step * step.toFloat()
                 val boxArea = (blobW * blobH).coerceAtLeast(1f)
                 val fillRatio = area / boxArea
 
                 if (
-                    radius in minR..maxR &&
+                    radius in minRadius..maxRadius &&
                     aspect in 0.65f..1.45f &&
                     fillRatio in 0.42f..0.96f &&
                     count >= 4
@@ -528,16 +821,13 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
                     val centerX = startX + (sumX / count) * step
                     val centerY = startY + (sumY / count) * step
 
-                    val whiteRatio = whiteLikePixels.toFloat() / count
-                    val avgLum = totalLum / count
-
                     balls.add(
                         Ball(
                             x = centerX,
                             y = centerY,
                             radius = radius,
-                            isWhiteCue = whiteRatio > 0.35f,
-                            brightness = avgLum * 255f
+                            isWhiteCue = whitePixels.toFloat() / count > 0.35f,
+                            brightness = totalBrightness / count * 255f
                         )
                     )
                 }
@@ -556,7 +846,7 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
         for (i in balls.indices) {
             if (used[i]) continue
 
-            var cur = balls[i]
+            var current = balls[i]
             used[i] = true
 
             for (j in i + 1 until balls.size) {
@@ -564,25 +854,24 @@ private fun findTableBounds(bitmap: Bitmap): RectF? {
 
                 val other = balls[j]
 
-                val dist = hypot(
-                    cur.x - other.x,
-                    cur.y - other.y
-                )
+                val dx = current.x - other.x
+                val dy = current.y - other.y
+                val distance = sqrt(dx * dx + dy * dy)
 
-                if (dist < (cur.radius + other.radius) * 0.72f) {
+                if (distance < (current.radius + other.radius) * 0.72f) {
                     used[j] = true
 
-                    cur = Ball(
-                        x = (cur.x + other.x) * 0.5f,
-                        y = (cur.y + other.y) * 0.5f,
-                        radius = max(cur.radius, other.radius),
-                        isWhiteCue = cur.isWhiteCue || other.isWhiteCue,
-                        brightness = max(cur.brightness, other.brightness)
+                    current = Ball(
+                        x = (current.x + other.x) * 0.5f,
+                        y = (current.y + other.y) * 0.5f,
+                        radius = max(current.radius, other.radius),
+                        isWhiteCue = current.isWhiteCue || other.isWhiteCue,
+                        brightness = max(current.brightness, other.brightness)
                     )
                 }
             }
 
-            merged.add(cur)
+            merged.add(current)
         }
 
         return merged
