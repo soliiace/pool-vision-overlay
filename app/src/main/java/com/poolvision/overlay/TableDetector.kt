@@ -69,199 +69,173 @@ object TableDetector {
         )
     }
 
-    /**
-     * Выделяет игровую поверхность по цвету сукна.
-     *
-     * Ищется крупнейшая связная область, похожая на цвет сукна,
-     * а не внешний силуэт стола.
-     *
-     * Используется HSV:
-     * - Hue — основной цвет сукна;
-     * - Saturation — насыщенность;
-     * - Value — яркость с допуском на тени.
-     *
-     * Результат возвращается как RectF для совместимости
-     * с существующей геометрией PoolOverlayView.
-     */
-    private fun findTableBounds(bitmap: Bitmap): RectF? {
-        val w = bitmap.width
-        val h = bitmap.height
-        val step = 2
+/**
+ * Определяет внутреннюю область игрового поля.
+ *
+ * Сначала выделяет сукно по HSV, затем уточняет границы
+ * по нескольким горизонтальным и вертикальным сечениям.
+ *
+ * В отличие от обычного boundingRect, границы не определяются
+ * по крайним пикселям всей связной цветовой области.
+ */
+private fun findTableBounds(bitmap: Bitmap): RectF? {
+    val w = bitmap.width
+    val h = bitmap.height
 
-        val cols = (w + step - 1) / step
-        val rows = (h + step - 1) / step
+    if (w < 100 || h < 100) return null
 
-        if (cols < 40 || rows < 30) return null
+    val hsv = FloatArray(3)
 
-        // Собираем несколько образцов цвета из центральной области.
-        // Медиана помогает не учитывать случайно попавшие в выборку шары.
-        val sampleHues = mutableListOf<Float>()
-        val sampleSaturations = mutableListOf<Float>()
-        val sampleValues = mutableListOf<Float>()
+    // Образцы берём из центральной области.
+    val hues = mutableListOf<Float>()
+    val saturations = mutableListOf<Float>()
+    val values = mutableListOf<Float>()
 
-        val hsv = FloatArray(3)
+    for (sy in 0..6) {
+        for (sx in 0..6) {
+            val x = (w * (0.36f + sx * 0.046f))
+                .toInt().coerceIn(0, w - 1)
 
-        for (sy in 0..8) {
-            for (sx in 0..8) {
-                val x = (w * (0.35f + sx * 0.0375f))
-                    .toInt()
-                    .coerceIn(0, w - 1)
+            val y = (h * (0.34f + sy * 0.053f))
+                .toInt().coerceIn(0, h - 1)
 
-                val y = (h * (0.30f + sy * 0.05f))
-                    .toInt()
-                    .coerceIn(0, h - 1)
+            android.graphics.Color.colorToHSV(
+                bitmap.getPixel(x, y), hsv
+            )
 
-                android.graphics.Color.colorToHSV(
-                    bitmap.getPixel(x, y),
-                    hsv
-                )
-
-                sampleHues.add(hsv[0])
-                sampleSaturations.add(hsv[1])
-                sampleValues.add(hsv[2])
-            }
+            hues.add(hsv[0])
+            saturations.add(hsv[1])
+            values.add(hsv[2])
         }
+    }
 
-        val feltHue = median(sampleHues)
-        val feltSaturation = median(sampleSaturations)
-        val feltValue = median(sampleValues)
+    val feltHue = median(hues)
+    val feltSat = median(saturations)
+    val feltValue = median(values)
 
-        // Не принимаем практически бесцветную или слишком тёмную область
-        // за достоверный образец сукна.
-        if (feltSaturation < 0.12f || feltValue < 0.08f) {
-            return null
-        }
+    if (feltSat < 0.12f || feltValue < 0.08f) return null
 
-        // Формируем маску пикселей, похожих на цвет сукна.
-        val rawMask = BooleanArray(cols * rows)
+    fun matchesFelt(x: Int, y: Int): Boolean {
+        if (x !in 0 until w || y !in 0 until h) return false
 
-        for (gy in 0 until rows) {
-            val y = (gy * step).coerceAtMost(h - 1)
-
-            for (gx in 0 until cols) {
-                val x = (gx * step).coerceAtMost(w - 1)
-
-                android.graphics.Color.colorToHSV(
-                    bitmap.getPixel(x, y),
-                    hsv
-                )
-
-                val hueDifference = abs(hsv[0] - feltHue)
-                val hueDistance = min(
-                    hueDifference,
-                    360f - hueDifference
-                )
-
-                val saturationMatches =
-                    abs(hsv[1] - feltSaturation) <= 0.42f
-
-                // Широкий допуск по яркости позволяет сохранить
-                // участки сукна, затемнённые тенями от бортов.
-                val valueMatches =
-                    hsv[2] >= max(0.06f, feltValue * 0.28f) &&
-                    hsv[2] <= min(1f, feltValue * 1.85f + 0.10f)
-
-                rawMask[gy * cols + gx] =
-                    hueDistance <= 18f &&
-                    saturationMatches &&
-                    valueMatches
-            }
-        }
-
-        // Заполняем небольшие разрывы от бликов, текстуры и шаров.
-        val mask = closeMask(rawMask, cols, rows)
-
-        // Ищем крупнейшую связную область сукна.
-        val visited = BooleanArray(mask.size)
-        val queue = IntArray(mask.size)
-
-        var bestCount = 0
-        var bestMinX = 0
-        var bestMaxX = 0
-        var bestMinY = 0
-        var bestMaxY = 0
-
-        for (index in mask.indices) {
-            if (!mask[index] || visited[index]) continue
-
-            var head = 0
-            var tail = 0
-
-            queue[tail++] = index
-            visited[index] = true
-
-            var count = 0
-
-            var minX = index % cols
-            var maxX = minX
-            var minY = index / cols
-            var maxY = minY
-
-            while (head < tail) {
-                val current = queue[head++]
-
-                val x = current % cols
-                val y = current / cols
-
-                count++
-
-                minX = min(minX, x)
-                maxX = max(maxX, x)
-                minY = min(minY, y)
-                maxY = max(maxY, y)
-
-                // 8-связность.
-                for (dy in -1..1) {
-                    for (dx in -1..1) {
-                        if (dx == 0 && dy == 0) continue
-
-                        val nx = x + dx
-                        val ny = y + dy
-
-                        if (nx !in 0 until cols || ny !in 0 until rows) {
-                            continue
-                        }
-
-                        val next = ny * cols + nx
-
-                        if (mask[next] && !visited[next]) {
-                            visited[next] = true
-                            queue[tail++] = next
-                        }
-                    }
-                }
-            }
-
-            if (count > bestCount) {
-                bestCount = count
-                bestMinX = minX
-                bestMaxX = maxX
-                bestMinY = minY
-                bestMaxY = maxY
-            }
-        }
-
-        // Слишком маленькая область не может быть игровым полем.
-        if (bestCount < mask.size * 0.08f) {
-            return null
-        }
-
-        val rect = RectF(
-            (bestMinX * step).toFloat(),
-            (bestMinY * step).toFloat(),
-            min(((bestMaxX + 1) * step).toFloat(), w.toFloat()),
-            min(((bestMaxY + 1) * step).toFloat(), h.toFloat())
+        android.graphics.Color.colorToHSV(
+            bitmap.getPixel(x, y), hsv
         )
 
-        // Проверяем примерные пропорции игрового поля.
-        val ratio = rect.width() / rect.height().coerceAtLeast(1f)
+        val hueDiff = abs(hsv[0] - feltHue)
+        val hueDistance = min(hueDiff, 360f - hueDiff)
 
-        if (ratio !in 1.25f..3.0f) return null
-        if (rect.width() < w * 0.35f) return null
-        if (rect.height() < h * 0.25f) return null
+        val saturationDiff = abs(hsv[1] - feltSat)
 
-        return rect
+        val valueMatches =
+            hsv[2] >= max(0.06f, feltValue * 0.30f) &&
+            hsv[2] <= min(1f, feltValue * 1.65f + 0.08f)
+
+        return hueDistance <= 13f &&
+            saturationDiff <= 0.30f &&
+            valueMatches
     }
+
+    /*
+     * Ищем границу не по одному пикселю, а по устойчивому
+     * переходу цвета: три последовательных несовпадения.
+     */
+    fun scanHorizontal(y: Int, direction: Int): Int? {
+        val center = w / 2
+        var misses = 0
+
+        for (distance in 0 until w / 2) {
+            val x = center + distance * direction
+
+            if (matchesFelt(x, y)) {
+                misses = 0
+            } else {
+                misses++
+
+                if (misses >= 3) {
+                    return x - (misses - 1) * direction
+                }
+            }
+        }
+
+        return null
+    }
+
+    fun scanVertical(x: Int, direction: Int): Int? {
+        val center = h / 2
+        var misses = 0
+
+        for (distance in 0 until h / 2) {
+            val y = center + distance * direction
+
+            if (matchesFelt(x, y)) {
+                misses = 0
+            } else {
+                misses++
+
+                if (misses >= 3) {
+                    return y - (misses - 1) * direction
+                }
+            }
+        }
+
+        return null
+    }
+
+    fun medianInt(items: List<Int>): Int? {
+        if (items.isEmpty()) return null
+        val sorted = items.sorted()
+        return sorted[sorted.size / 2]
+    }
+
+    // Несколько сечений уменьшают влияние шаров и разметки.
+    val horizontalY = listOf(
+        0.28f, 0.36f, 0.44f, 0.56f, 0.64f, 0.72f
+    ).map { (h * it).toInt() }
+
+    val verticalX = listOf(
+        0.25f, 0.35f, 0.42f, 0.58f, 0.65f, 0.75f
+    ).map { (w * it).toInt() }
+
+    val leftCandidates = horizontalY.mapNotNull {
+        scanHorizontal(it, -1)
+    }
+
+    val rightCandidates = horizontalY.mapNotNull {
+        scanHorizontal(it, 1)
+    }
+
+    val topCandidates = verticalX.mapNotNull {
+        scanVertical(it, -1)
+    }
+
+    val bottomCandidates = verticalX.mapNotNull {
+        scanVertical(it, 1)
+    }
+
+    val left = medianInt(leftCandidates) ?: return null
+    val right = medianInt(rightCandidates) ?: return null
+    val top = medianInt(topCandidates) ?: return null
+    val bottom = medianInt(bottomCandidates) ?: return null
+
+    val rect = RectF(
+        left.toFloat(),
+        top.toFloat(),
+        right.toFloat(),
+        bottom.toFloat()
+    )
+
+    if (rect.width() <= 0f || rect.height() <= 0f) return null
+
+    val ratio = rect.width() / rect.height()
+
+    if (ratio !in 1.25f..3.0f) return null
+    if (rect.width() < w * 0.35f) return null
+    if (rect.height() < h * 0.25f) return null
+
+    return rect
+}
+
 
     /**
      * Морфологическое замыкание:
