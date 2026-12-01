@@ -3,6 +3,7 @@ package com.poolvision.overlay
 import android.graphics.Bitmap
 import android.graphics.RectF
 import java.util.ArrayDeque
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -37,7 +38,7 @@ object TableDetector {
         if (w < 100 || h < 100) return SceneState()
 
         frameCounter++
-        val table = if (cachedTable == null || frameCounter % 15 == 0) {
+        val table = if (cachedTable == null || frameCounter % 12 == 0) {
             findTableBounds(bitmap).also { if (it != null) cachedTable = it }
         } else {
             cachedTable
@@ -46,7 +47,8 @@ object TableDetector {
         val balls = findBalls(bitmap, table)
         val cueBall = balls
             .filter { it.isWhiteCue }
-            .maxByOrNull { it.brightness }
+            .maxByOrNull { it.radius * 2f + it.brightness * 0.05f }
+            ?: balls.maxByOrNull { it.brightness }
 
         return SceneState(
             tableRect = table,
@@ -55,37 +57,67 @@ object TableDetector {
         )
     }
 
+    /**
+     * Ищет доминирующий прямоугольный стол любого цвета в центральной зоне экрана.
+     */
     private fun findTableBounds(bitmap: Bitmap): RectF? {
         val w = bitmap.width
         val h = bitmap.height
-        val step = 4
+        val step = 6
 
         val cols = w / step
         val rows = h / step
-        if (cols <= 4 || rows <= 4) return null
+        if (cols < 12 || rows < 10) return null
 
-        val colFeltCount = IntArray(cols)
-        val rowFeltCount = IntArray(rows)
+        // Собираем квантованный цвет (RGB по 4 бита на канал) для поиска самого массового фона поля
+        val hist = HashMap<Int, Int>()
+        val xStart = (cols * 0.15f).toInt()
+        val xEnd = (cols * 0.85f).toInt()
+        val yStart = (rows * 0.18f).toInt()
+        val yEnd = (rows * 0.88f).toInt()
+
+        for (ry in yStart until yEnd) {
+            val y = ry * step
+            for (cx in xStart until xEnd) {
+                val x = cx * step
+                val q = quantizeColor(bitmap.getPixel(x, y))
+                hist[q] = (hist[q] ?: 0) + 1
+            }
+        }
+
+        val dominantColor = hist.maxByOrNull { it.value }?.key ?: return null
+        val dr = (dominantColor shr 8) and 0xF
+        val dg = (dominantColor shr 4) and 0xF
+        val db = dominantColor and 0xF
+
+        fun isDominantLike(px: Int): Boolean {
+            val r = ((px shr 20) and 0xF)
+            val g = ((px shr 12) and 0xF)
+            val b = ((px shr 4) and 0xF)
+            return abs(r - dr) <= 3 && abs(g - dg) <= 3 && abs(b - db) <= 3
+        }
+
+        val colHits = IntArray(cols)
+        val rowHits = IntArray(rows)
 
         for (ry in 0 until rows) {
             val y = ry * step
             for (cx in 0 until cols) {
                 val x = cx * step
-                val p = bitmap.getPixel(x, y)
-                if (isFeltColor(p)) {
-                    colFeltCount[cx]++
-                    rowFeltCount[ry]++
+                if (isDominantLike(bitmap.getPixel(x, y))) {
+                    colHits[cx]++
+                    rowHits[ry]++
                 }
             }
         }
 
-        val minColHits = (rows * 0.22f).toInt().coerceAtLeast(6)
-        val minRowHits = (cols * 0.22f).toInt().coerceAtLeast(6)
+        val minColHits = ((yEnd - yStart) * 0.35f).toInt().coerceAtLeast(4)
+        val minRowHits = ((xEnd - xStart) * 0.35f).toInt().coerceAtLeast(4)
 
         var leftCol = -1
         var rightCol = -1
         for (c in 0 until cols) {
-            if (colFeltCount[c] >= minColHits) {
+            if (colHits[c] >= minColHits) {
                 if (leftCol == -1) leftCol = c
                 rightCol = c
             }
@@ -94,27 +126,43 @@ object TableDetector {
         var topRow = -1
         var bottomRow = -1
         for (r in 0 until rows) {
-            if (rowFeltCount[r] >= minRowHits) {
+            if (rowHits[r] >= minRowHits) {
                 if (topRow == -1) topRow = r
                 bottomRow = r
             }
         }
 
-        if (leftCol == -1 || rightCol - leftCol < cols * 0.35f) return null
-        if (topRow == -1 || bottomRow - topRow < rows * 0.25f) return null
+        if (leftCol == -1 || topRow == -1) return null
 
-        return RectF(
+        val rect = RectF(
             (leftCol * step).toFloat(),
             (topRow * step).toFloat(),
-            (rightCol * step).toFloat(),
-            (bottomRow * step).toFloat()
+            ((rightCol + 1) * step).toFloat(),
+            ((bottomRow + 1) * step).toFloat()
         )
+
+        // Проверяем, что область похожа на стол: достаточно широкая и не занимает весь экран впритык
+        val ratio = rect.width() / rect.height().coerceAtLeast(1f)
+        if (ratio !in 1.35f..2.6f) return null
+        if (rect.width() < w * 0.45f || rect.height() < h * 0.35f) return null
+
+        return rect
     }
 
+    private fun quantizeColor(color: Int): Int {
+        val r = (color shr 20) and 0xF
+        val g = (color shr 12) and 0xF
+        val b = (color shr 4) and 0xF
+        return (r shl 8) or (g shl 4) or b
+    }
+
+    /**
+     * Ищет шары внутри найденного стола по контрасту относительно сукна стола.
+     */
     private fun findBalls(bitmap: Bitmap, table: RectF): List<Ball> {
-        val step = 3
-        val insetX = table.width() * 0.035f
-        val insetY = table.height() * 0.045f
+        val step = 2
+        val insetX = table.width() * 0.045f
+        val insetY = table.height() * 0.06f
 
         val startX = (table.left + insetX).toInt().coerceAtLeast(0)
         val endX = (table.right - insetX).toInt().coerceAtMost(bitmap.width - 1)
@@ -125,7 +173,25 @@ object TableDetector {
         val gridH = ((endY - startY) / step).coerceAtLeast(1)
         if (gridW <= 4 || gridH <= 4) return emptyList()
 
-        // Собираем пиксели стола в один массив для быстрого чтения и морфологической очистки
+        // Оцениваем средний цвет сукна в центре стола
+        val centerSample = bitmap.getPixel(
+            ((startX + endX) / 2).coerceIn(0, bitmap.width - 1),
+            ((startY + endY) / 2).coerceIn(0, bitmap.height - 1)
+        )
+        val feltR = (centerSample shr 16) and 0xFF
+        val feltG = (centerSample shr 8) and 0xFF
+        val feltB = centerSample and 0xFF
+
+        fun isDifferentFromFelt(p: Int): Boolean {
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            val diff = abs(r - feltR) + abs(g - feltG) + abs(b - feltB)
+            // Отсекаем и сукно, и совсем чёрные дыры луз
+            val isBlackHole = r < 32 && g < 32 && b < 32
+            return diff > 68 && !isBlackHole
+        }
+
         val pixels = IntArray(gridW * gridH)
         val rawMask = BooleanArray(gridW * gridH)
 
@@ -136,11 +202,10 @@ object TableDetector {
                 val px = startX + gx * step
                 val p = bitmap.getPixel(px, py)
                 pixels[rowOffset + gx] = p
-                rawMask[rowOffset + gx] = !isFeltColor(p) && !isPocketHole(p)
+                rawMask[rowOffset + gx] = isDifferentFromFelt(p)
             }
         }
 
-        // Лёгкая медианная фильтрация 3x3: убирает одиночные блики, искры кия и мелкий шум интерфейса
         val cleanMask = BooleanArray(gridW * gridH)
         for (gy in 1 until gridH - 1) {
             for (gx in 1 until gridW - 1) {
@@ -159,8 +224,8 @@ object TableDetector {
         val balls = mutableListOf<Ball>()
         val queue = ArrayDeque<Int>()
 
-        val minR = (min(table.width(), table.height()) * 0.014f).coerceAtLeast(6f)
-        val maxR = (min(table.width(), table.height()) * 0.048f).coerceAtLeast(24f)
+        val minR = (min(table.width(), table.height()) * 0.015f).coerceAtLeast(5f)
+        val maxR = (min(table.width(), table.height()) * 0.055f).coerceAtLeast(26f)
 
         for (gy in 1 until gridH - 1) {
             for (gx in 1 until gridW - 1) {
@@ -178,7 +243,7 @@ object TableDetector {
                 var minGy = gy
                 var maxGy = gy
                 var whiteLikePixels = 0
-                var totalV = 0f
+                var totalLum = 0f
 
                 while (queue.isNotEmpty()) {
                     val cur = queue.removeFirst()
@@ -186,15 +251,21 @@ object TableDetector {
                     val cy = cur / gridW
 
                     val p = pixels[cur]
-                    val (sat, valB) = getSatAndVal(p)
+                    val r = ((p shr 16) and 0xFF) / 255f
+                    val g = ((p shr 8) and 0xFF) / 255f
+                    val b = (p and 0xFF) / 255f
+
+                    val maxC = max(r, max(g, b))
+                    val minC = min(r, min(g, b))
+                    val sat = if (maxC > 0f) (maxC - minC) / maxC else 0f
+                    val lum = (r + g + b) / 3f
 
                     count++
                     sumX += cx
                     sumY += cy
-                    totalV += valB
+                    totalLum += lum
 
-                    // Белый биток имеет высокую яркость V и низкую насыщенность S (с учётом лёгкой тени на краях шара)
-                    if (valB > 0.78f && sat < 0.24f) {
+                    if (lum > 0.72f && sat < 0.30f) {
                         whiteLikePixels++
                     }
 
@@ -227,18 +298,18 @@ object TableDetector {
                 val boxArea = (blobW * blobH).coerceAtLeast(1f)
                 val fillRatio = area / boxArea
 
-                if (radius in minR..maxR && aspect in 0.65f..1.45f && fillRatio in 0.45f..0.95f && count >= 5) {
+                if (radius in minR..maxR && aspect in 0.65f..1.45f && fillRatio in 0.42f..0.96f && count >= 4) {
                     val centerX = startX + (sumX / count) * step
                     val centerY = startY + (sumY / count) * step
                     val whiteRatio = whiteLikePixels.toFloat() / count
-                    val avgVal = totalV / count
+                    val avgLum = totalLum / count
                     balls.add(
                         Ball(
                             x = centerX,
                             y = centerY,
                             radius = radius,
-                            isWhiteCue = whiteRatio > 0.38f,
-                            brightness = avgVal * 255f
+                            isWhiteCue = whiteRatio > 0.35f,
+                            brightness = avgLum * 255f
                         )
                     )
                 }
@@ -275,48 +346,5 @@ object TableDetector {
             merged.add(cur)
         }
         return merged
-    }
-
-    private fun isFeltColor(color: Int): Boolean {
-        val r = ((color shr 16) and 0xFF) / 255f
-        val g = ((color shr 8) and 0xFF) / 255f
-        val b = (color and 0xFF) / 255f
-
-        val maxC = max(r, max(g, b))
-        val minC = min(r, min(g, b))
-        val delta = maxC - minC
-
-        // Сукно не должно быть слишком тёмным (луза/тень) или выбеленным бликом
-        if (maxC < 0.16f || maxC > 0.90f) return false
-        val sat = if (maxC > 0f) delta / maxC else 0f
-        if (sat < 0.25f) return false
-
-        // Вычисляем Hue в градусах [0..360)
-        val hue = when {
-            delta < 0.0001f -> 0f
-            maxC == g -> 60f * (((b - r) / delta) + 2f)
-            maxC == b -> 60f * (((r - g) / delta) + 4f)
-            else -> 60f * (((g - b) / delta) % 6f)
-        }.let { if (it < 0f) it + 360f else it }
-
-        // Классические столы 8 Ball Pool: изумрудно-зелёные (85°..165°) и сине-голубые (175°..235°)
-        return hue in 85f..235f
-    }
-
-    private fun isPocketHole(color: Int): Boolean {
-        val r = (color shr 16) and 0xFF
-        val g = (color shr 8) and 0xFF
-        val b = color and 0xFF
-        return r < 42 && g < 42 && b < 42
-    }
-
-    private fun getSatAndVal(color: Int): Pair<Float, Float> {
-        val r = ((color shr 16) and 0xFF) / 255f
-        val g = ((color shr 8) and 0xFF) / 255f
-        val b = (color and 0xFF) / 255f
-        val maxC = max(r, max(g, b))
-        val minC = min(r, min(g, b))
-        val sat = if (maxC > 0f) (maxC - minC) / maxC else 0f
-        return sat to maxC
     }
 }
