@@ -150,7 +150,6 @@ class PoolOverlayView(context: Context) : View(context) {
             val pockets = getPocketPoints(table)
             val pocketCaptureRadius = (s.cueBall?.radius ?: 16f) * 2.1f
 
-            // Вычисляем подсвеченные лузы заранее
             val highlightedPockets = mutableSetOf<Int>()
             val cue = s.cueBall
             if (cue != null) {
@@ -243,21 +242,17 @@ class PoolOverlayView(context: Context) : View(context) {
 
         val directBlocked = isPathBlocked(cue.x, cue.y, ghostX, ghostY, cue, target, allBalls)
 
-        // Если прямой путь перекрыт — пробуем найти чистый kick-удар от одного из 4 бортов в точку ghost
         val kickPoint = if (directBlocked) {
             findBestKickPoint(cue, target, ghostX, ghostY, allBalls, table)
         } else {
             null
         }
 
-        // Расчёт линии движения прицельного шара после контакта
         val (hitPoint, hitNormal) = raycastToTableWithNormal(target.x, target.y, nx, ny, table, target.radius)
 
-        // 1. Проверяем прямое попадание прицельного шара в лузу
         var matchedPocket = findPocketOnSegment(target.x, target.y, hitPoint.x, hitPoint.y, pockets, pocketCaptureRadius)
         var pocketOnBounce = false
 
-        // 2. Если прямого попадания нет, строим отскок от борта и проверяем лузу на втором отрезке
         var bounceEnd: PointF? = null
         if (hitNormal != null) {
             val rx = nx - 2f * (nx * hitNormal.x + ny * hitNormal.y) * hitNormal.x
@@ -291,7 +286,6 @@ class PoolOverlayView(context: Context) : View(context) {
     private fun drawShot(canvas: Canvas, cue: TableDetector.Ball, target: TableDetector.Ball, shot: ShotPlan) {
         val isPocketShot = shot.pocketIndex >= 0
 
-        // Путь битка до точки контакта (прямой или через отскок от борта)
         if (!shot.isDirectBlocked) {
             canvas.drawLine(cue.x, cue.y, shot.ghostX, shot.ghostY, cueLinePaint)
         } else if (shot.kickWallPoint != null) {
@@ -302,21 +296,17 @@ class PoolOverlayView(context: Context) : View(context) {
             canvas.drawLine(cue.x, cue.y, shot.ghostX, shot.ghostY, blockedCueLinePaint)
         }
 
-        // Точка контакта Ghost Ball
         canvas.drawCircle(shot.ghostX, shot.ghostY, cue.radius, ghostPaint)
 
-        // Линия движения прицельного шара (подсвечиваем зелёным, если ведёт в лузу)
         val firstSegPaint = if (isPocketShot && !shot.isPocketOnBounce) pocketShotLinePaint else targetLinePaint
         canvas.drawLine(target.x, target.y, shot.targetHitPoint.x, shot.targetHitPoint.y, firstSegPaint)
 
-        // Линия отскока от борта
         val bounceEnd = shot.bounceEndPoint
         if (bounceEnd != null) {
             val secondSegPaint = if (shot.isPocketOnBounce) pocketBounceLinePaint else bounceLinePaint
             canvas.drawLine(shot.targetHitPoint.x, shot.targetHitPoint.y, bounceEnd.x, bounceEnd.y, secondSegPaint)
         }
 
-        // Кольцо вокруг прицельного шара
         val ringPaint = if (isPocketShot) targetPocketRingPaint else targetRingPaint
         canvas.drawCircle(target.x, target.y, target.radius + 3f, ringPaint)
     }
@@ -335,12 +325,11 @@ class PoolOverlayView(context: Context) : View(context) {
         val top = table.top + r
         val bottom = table.bottom - r
 
-        // Зеркальные отражения точки ghost относительно 4 бортов
         val mirrors = listOf(
-            PointF(2f * left - ghostX, ghostY),   // левый борт
-            PointF(2f * right - ghostX, ghostY),  // правый борт
-            PointF(ghostX, 2f * top - ghostY),    // верхний борт
-            PointF(ghostX, 2f * bottom - ghostY)  // нижний борт
+            PointF(2f * left - ghostX, ghostY),
+            PointF(2f * right - ghostX, ghostY),
+            PointF(ghostX, 2f * top - ghostY),
+            PointF(ghostX, 2f * bottom - ghostY)
         )
 
         var bestPoint: PointF? = null
@@ -352,25 +341,33 @@ class PoolOverlayView(context: Context) : View(context) {
             when (wallIdx) {
                 0 -> {
                     wx = left
-                    val t = (wx - cue.x) / (m.x - cue.x).takeIf { abs(it) > 0.001f } ?: continue
+                    val denom = m.x - cue.x
+                    if (abs(denom) <= 0.001f) continue
+                    val t = (wx - cue.x) / denom
                     if (t !in 0.05f..0.95f) continue
                     wy = cue.y + (m.y - cue.y) * t
                 }
                 1 -> {
                     wx = right
-                    val t = (wx - cue.x) / (m.x - cue.x).takeIf { abs(it) > 0.001f } ?: continue
+                    val denom = m.x - cue.x
+                    if (abs(denom) <= 0.001f) continue
+                    val t = (wx - cue.x) / denom
                     if (t !in 0.05f..0.95f) continue
                     wy = cue.y + (m.y - cue.y) * t
                 }
                 2 -> {
                     wy = top
-                    val t = (wy - cue.y) / (m.y - cue.y).takeIf { abs(it) > 0.001f } ?: continue
+                    val denom = m.y - cue.y
+                    if (abs(denom) <= 0.001f) continue
+                    val t = (wy - cue.y) / denom
                     if (t !in 0.05f..0.95f) continue
                     wx = cue.x + (m.x - cue.x) * t
                 }
                 else -> {
                     wy = bottom
-                    val t = (wy - cue.y) / (m.y - cue.y).takeIf { abs(it) > 0.001f } ?: continue
+                    val denom = m.y - cue.y
+                    if (abs(denom) <= 0.001f) continue
+                    val t = (wy - cue.y) / denom
                     if (t !in 0.05f..0.95f) continue
                     wx = cue.x + (m.x - cue.x) * t
                 }
@@ -378,7 +375,6 @@ class PoolOverlayView(context: Context) : View(context) {
 
             if (wx !in left..right || wy !in top..bottom) continue
 
-            // Проверяем, что оба плеча kick-удара свободны от других шаров
             val leg1Blocked = isPathBlocked(cue.x, cue.y, wx, wy, cue, target, allBalls)
             val leg2Blocked = isPathBlocked(wx, wy, ghostX, ghostY, cue, target, allBalls)
             if (!leg1Blocked && !leg2Blocked) {
